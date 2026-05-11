@@ -2,18 +2,18 @@ import asyncio
 import json
 import os
 from dotenv import load_dotenv
+load_dotenv()
+
 import gradio as gr
 from mcp.client.stdio import stdio_client
 from mcp import StdioServerParameters, ClientSession
 from openai import AsyncOpenAI
+from langsmith import wrappers, traceable
 
-# Load environment variables (API Key)
-load_dotenv()
-
-client = AsyncOpenAI(
+client = wrappers.wrap_openai(AsyncOpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key=os.getenv("OPENROUTER_API_KEY")
-)
+))
 
 # 1. Get the exact directory where THIS file (calculator_client.py) lives
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +21,7 @@ CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 # 2. Look for the server file inside that exact same directory
 SERVER_PATH = os.path.join(CURRENT_DIR, "calculator_server.py")
 
+@traceable(name="Calculator_Chat_Loop")
 async def chat_with_agent(user_message: str, history: list):
     
     server_params = StdioServerParameters(
@@ -85,7 +86,7 @@ async def chat_with_agent(user_message: str, history: list):
                     })
 
                 final_response = await client.chat.completions.create(
-                    model="gpt-4o-mini",
+                    model="openai/gpt-4o-mini",
                     messages=messages
                 )
                 return final_response.choices[0].message.content
