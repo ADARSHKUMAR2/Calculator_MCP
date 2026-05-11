@@ -1,89 +1,103 @@
-# mcp_client.py
 import asyncio
 import json
 import os
+from dotenv import load_dotenv
+import gradio as gr
 from mcp.client.stdio import stdio_client
 from mcp import StdioServerParameters, ClientSession
 from openai import AsyncOpenAI
 
-async def main():
-    # 1. Define how to boot the MCP server
-    # We use 'python' to run the script we just made
+# Load environment variables (API Key)
+load_dotenv()
+
+client = AsyncOpenAI(
+    base_url="https://openrouter.ai/api/v1",
+    api_key=os.getenv("OPENROUTER_API_KEY")
+)
+
+# 1. Get the exact directory where THIS file (calculator_client.py) lives
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# 2. Look for the server file inside that exact same directory
+SERVER_PATH = os.path.join(CURRENT_DIR, "calculator_server.py")
+
+async def chat_with_agent(user_message: str, history: list):
+    
     server_params = StdioServerParameters(
         command="python", 
-        args=["calculator_server.py"], 
+        args=[SERVER_PATH], 
         env=None
     )
 
-    print("🔌 Connecting to MCP Server...")
     async with stdio_client(server_params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
 
-            # 2. Ask the server what tools it has
             mcp_tools_response = await session.list_tools()
-            
-            # 3. Translate the MCP tools into OpenAI's native format
-            openai_tools = []
-            for tool in mcp_tools_response.tools:
-                openai_tools.append({
+            openai_tools = [
+                {
                     "type": "function",
                     "function": {
                         "name": tool.name,
                         "description": tool.description,
                         "parameters": tool.inputSchema
                     }
-                })
+                }
+                for tool in mcp_tools_response.tools
+            ]
 
-            print("🧠 Asking OpenAI a math question...")
-            client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+            # --- THE BULLETPROOF HISTORY FIX ---
+            messages = [{"role": "system", "content": "You are a helpful AI with access to a calculator. Use the tool when asked to do math."}]
             
-            # We setup our raw conversation history
-            messages = [{"role": "user", "content": "What is 7483 multiplied by 921?"}]
+            for item in history:
+                # If Gradio passes modern dictionaries: [{"role": "user", "content": "hi"}]
+                if isinstance(item, dict):
+                    messages.append(item)
+                # If Gradio passes older lists/tuples: [["user text", "ai text"]]
+                elif isinstance(item, (list, tuple)):
+                    if item[0]: messages.append({"role": "user", "content": item[0]})
+                    if item[1]: messages.append({"role": "assistant", "content": item[1]})
+            
+            # Add the current user message
+            messages.append({"role": "user", "content": user_message})
+            # -----------------------------------
 
-            # 4. Make the first raw OpenAI call
             response = await client.chat.completions.create(
-                model="gpt-4o-mini",
+                model="openai/gpt-4o-mini",
                 messages=messages,
                 tools=openai_tools
             )
 
-            # OpenAI's response (which should be a request to use the tool)
             ai_message = response.choices[0].message
             messages.append(ai_message)
 
-            # 5. Handle the Tool Call manually
             if ai_message.tool_calls:
                 for tool_call in ai_message.tool_calls:
-                    print(f"🛠️  OpenAI requested tool: {tool_call.function.name}")
-                    
-                    # Parse the arguments the AI generated
                     args = json.loads(tool_call.function.arguments)
-                    print(f"📦 Arguments: {args}")
-
-                    # 6. Actually run the tool via the MCP connection!
-                    mcp_result = await session.call_tool(tool_call.function.name, args)
                     
-                    # Extract the text answer from the MCP result
+                    mcp_result = await session.call_tool(tool_call.function.name, args)
                     answer_text = mcp_result.content[0].text
-                    print(f"✅ MCP Server calculated: {answer_text}")
-
-                    # 7. Add the result back to the conversation history
+                    
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tool_call.id,
                         "content": answer_text
                     })
 
-                # 8. Send the history back to OpenAI for the final English response
-                print("\n✍️  Asking OpenAI to summarize the final answer...")
                 final_response = await client.chat.completions.create(
                     model="gpt-4o-mini",
                     messages=messages
                 )
-                
-                print("\n🤖 Final Output:")
-                print(final_response.choices[0].message.content)
+                return final_response.choices[0].message.content
+            
+            return ai_message.content
+
+# Removed the 'type' parameter entirely
+demo = gr.ChatInterface(
+    fn=chat_with_agent, 
+    title="🧮 MCP Calculator Agent",
+    description="Ask me math questions! I will use my local FastMCP server to calculate the answers."
+)
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    demo.launch()
